@@ -48,7 +48,12 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Prepare desktop runtime and native tools
-        run: pnpm run prepare:desktop-runtime
+        # The ZIP extractor spawns powershell.exe (5.1), not the runner's PowerShell 7.
+        run: |
+          $env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
+          powershell.exe -NoProfile -NonInteractive -Command "(Get-Command Expand-Archive -ErrorAction Stop).Module.Path"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm run prepare:desktop-runtime
 
       - name: Build desktop workspace dependencies
         run: pnpm -r --workspace-concurrency=2 --filter '@zcode/desktop...' --filter '!@zcode/desktop' run build
