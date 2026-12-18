@@ -1,0 +1,122 @@
+name: ZCode Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      HUSKY: '0'
+      NODE_OPTIONS: --max-old-space-size=8192
+      ZCODE_ENV: production
+      ZCODE_ENABLE_WINDOWS_SIGN: '0'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      NATIVE_SEARCH_TOOLS_ARTIFACT_SOURCE: repository
+      ELECTRON_MIRROR: https://github.com/electron/electron/releases/download/
+
+    steps:
+      - name: Configure Git for Windows
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.14.0'
+          package-manager-cache: false
+
+      - name: Check source and install pnpm
+        run: |
+          node scripts/check-workspace-freshness.mjs --no-fetch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm install --global pnpm@10.33.2 --no-audit --no-fund
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare desktop runtime and native tools
+        run: pnpm run prepare:desktop-runtime
+
+      - name: Build desktop workspace dependencies
+        run: pnpm -r --workspace-concurrency=2 --filter '@zcode/desktop...' --filter '!@zcode/desktop' run build
+
+      - name: Build the desktop application
+        run: pnpm --dir packages/desktop run build:no-runtime-assets
+
+      - name: Bundle Windows x64 and verify packaged dependencies
+        run: pnpm --dir packages/desktop run bundle -- --os win --arch x64 --skip-prepare --skip-build
+
+      - name: Verify package contents and create portable ZIP
+        id: files
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $dist = Resolve-Path packages/desktop/dist
+          $app = Join-Path $dist 'win-unpacked'
+          $installer = Get-Item "$dist/ZCode-$version-win-x64.exe"
+          foreach ($file in @('ZCode.exe', 'resources/app.asar', 'resources/THIRD-PARTY-NOTICES.md')) {
+            if ((Get-Item -LiteralPath (Join-Path $app $file)).Length -le 0) { throw "Empty file: $file" }
+          }
+          $stem = "ZCode-$version-$($env:GITHUB_SHA.Substring(0,8))-Win-x64"
+          $zip = Join-Path $dist "$stem-portable.zip"
+          Push-Location $app
+          try {
+            7z a -tzip -mx=5 -bsp0 $zip '.\*'
+            if ($LASTEXITCODE) { throw 'Failed to create portable ZIP' }
+            7z t -bsp0 $zip
+            if ($LASTEXITCODE) { throw 'Portable ZIP integrity check failed' }
+          } finally { Pop-Location }
+          $setup = Rename-Item -LiteralPath $installer.FullName -NewName "$stem-setup.exe" -PassThru
+          "portable=$zip" >> $env:GITHUB_OUTPUT
+          "installer=$($setup.FullName)" >> $env:GITHUB_OUTPUT
+          "## ZCode $version - Windows x64 (unsigned)" >> $env:GITHUB_STEP_SUMMARY
+          "Commit: $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($file in @((Get-Item $zip), $setup)) {
+            if ($file.Length -le 0) { throw "Empty file: $file" }
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            $line = "- $($file.Name) ($($file.Length) bytes) SHA-256: $hash"
+            Write-Output $line
+            $line >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.files.outputs.portable }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.files.outputs.installer }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Typecheck upstream source
+        id: types
+        continue-on-error: true
+        run: pnpm run typecheck
+
+      - name: Lint upstream source
+        id: lint
+        continue-on-error: true
+        run: pnpm run lint
+
+      - name: Report source diagnostics separately from packaging
+        run: |
+          "- Typecheck: ${{ steps.types.outcome }}" >> $env:GITHUB_STEP_SUMMARY
+          "- Lint: ${{ steps.lint.outcome }}" >> $env:GITHUB_STEP_SUMMARY
